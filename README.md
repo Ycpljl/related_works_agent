@@ -456,6 +456,15 @@ CLI 参数 > 环境变量 > project.yaml 的 llm 配置 > 内置默认值
 
 ranking 字段包括 `relevance_rank`、`relevance_score`、`relevance_label`、`decision`、`confidence`、`relevance_reason`、`matched_aspects`、`missing_information`、`ranking_query`、`ranking_model`。
 
+进度显示：Step 6 会逐篇串行调用 LLM。当在交互式终端运行真实排序时，会在 `stderr` 上显示单行进度条，包含已完成数量、百分比、失败数、速率和预估剩余时间，例如：
+
+```text
+Ranking [############------------] 180/371 ( 48.5%) failed=0 0.14 paper/s ETA 22m37s
+```
+
+进度条写入 `stderr`，因此重定向 `stdout` 或在测试/管道中运行时不会干扰输出；`--dry-run` 以及被重定向（非 TTY）的场景会自动静默。
+
+
 ## Step 7: 导出写作材料
 
 把 enriched/ranked 数据导出成写作友好的文件。

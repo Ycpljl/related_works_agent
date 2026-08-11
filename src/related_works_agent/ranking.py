@@ -7,9 +7,11 @@ import argparse
 import csv
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
+
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -327,8 +329,10 @@ def run_ranking(
     jsonl_output: str | Path | None = None,
     client: Any | None = None,
     run_timestamp: str | None = None,
+    show_progress: bool | None = None,
 ) -> RankingRunResult:
     input_path = Path(input_file)
+
     output_path = Path(output_file)
     papers = read_papers(input_path)
     if not papers:
@@ -361,6 +365,7 @@ def run_ranking(
             f"Missing LLM API key. Pass --llm-api-key or set {llm_config.api_key_env}."
         )
 
+    real_client = client is None
     if client is None:
         client = OpenAICompatibleChatClient(
             base_url=llm_config.base_url,
@@ -368,13 +373,20 @@ def run_ranking(
             timeout_seconds=llm_config.timeout_seconds,
         )
 
+    if show_progress is None:
+        # Auto-enable only for real runs against a live endpoint when stderr is
+        # an interactive terminal; stays quiet under test/pipe redirection.
+        show_progress = real_client and sys.stderr.isatty()
+
     started_at = now_iso()
     ranked, audit_records = rank_papers(
         selected,
         query_text,
         client=client,
         llm_config=llm_config,
+        show_progress=show_progress,
     )
+
     output_rows = ranked[:top] if top > 0 else ranked
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,9 +435,14 @@ def rank_papers(
     *,
     client: Any,
     llm_config: LLMRankingConfig,
+    show_progress: bool = False,
 ) -> tuple[list[dict[str, str]], list[dict[str, object]]]:
     ranked = []
     audit_records = []
+
+    total = len(papers)
+    progress = ProgressReporter(total, enabled=show_progress)
+    failed = 0
 
     for original_index, paper in enumerate(papers):
         payload = paper_payload(paper, original_index=original_index)
@@ -464,12 +481,72 @@ def rank_papers(
             }
         )
 
+        if error:
+            failed += 1
+        progress.update(failed=failed)
+
+    progress.close()
+
     ranked.sort(key=ranking_sort_key)
     for rank, paper in enumerate(ranked, 1):
         paper["relevance_rank"] = str(rank)
         paper.pop("_original_index", None)
 
     return ranked, audit_records
+
+
+class ProgressReporter:
+    """Lightweight single-line progress bar rendered to stderr.
+
+    Writes to stderr so it never interferes with stdout that other tools or
+    tests may capture. Silently no-ops when disabled or when there is nothing
+    to report.
+    """
+
+    def __init__(self, total: int, *, enabled: bool, stream: Any | None = None) -> None:
+        self.total = total
+        self.enabled = enabled and total > 0
+        self.stream = stream if stream is not None else sys.stderr
+        self.count = 0
+        self.started = time.monotonic()
+
+    def update(self, *, failed: int = 0) -> None:
+        if not self.enabled:
+            return
+        self.count += 1
+        elapsed = max(time.monotonic() - self.started, 1e-9)
+        rate = self.count / elapsed
+        remaining = self.total - self.count
+        eta = remaining / rate if rate > 0 else 0.0
+        pct = self.count / self.total * 100
+        bar_width = 24
+        filled = int(bar_width * self.count / self.total)
+        bar = "#" * filled + "-" * (bar_width - filled)
+        line = (
+            f"\rRanking [{bar}] {self.count}/{self.total} "
+            f"({pct:5.1f}%) failed={failed} "
+            f"{rate:0.2f} paper/s ETA {format_duration(eta)}"
+        )
+        self.stream.write(line)
+        self.stream.flush()
+
+    def close(self) -> None:
+        if not self.enabled:
+            return
+        self.stream.write("\n")
+        self.stream.flush()
+
+
+def format_duration(seconds: float) -> str:
+    seconds = int(max(seconds, 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours:d}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes:d}m{secs:02d}s"
+    return f"{secs:d}s"
+
 
 
 def call_llm_with_retries(
