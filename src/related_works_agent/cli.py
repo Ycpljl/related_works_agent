@@ -13,6 +13,7 @@ from collections.abc import Sequence
 COMMANDS = {
     "init": ("related_works_agent.init_project", False, "Create a topic-specific project directory"),
     "search": ("related_works_agent.search", False, "Search academic providers for candidate papers"),
+    "manual-search": ("related_works_agent.manual_search", False, "Import bookmark links as manual raw search supplements"),
     "merge": ("related_works_agent.merge", False, "Merge CSV files and deduplicate papers"),
     "enrich": ("related_works_agent.enrich_papers", True, "Enrich papers from structured sources with optional LLM fallback"),
     "re-enrich": ("related_works_agent.re_enrich", True, "Retry incomplete enriched metadata"),

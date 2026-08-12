@@ -32,6 +32,9 @@ Thumbs.db
 # Logs
 *.log
 
+# Browser bookmark exports
+bookmarks_*.html
+
 
 # Workflow caches and generated artifacts
 metadata_cache.sqlite

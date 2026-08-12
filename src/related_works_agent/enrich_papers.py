@@ -18,25 +18,7 @@ from .cache import PaperCache, enrichment_status
 from .project import cache_path, candidates_path, enriched_path
 from .records import ensure_fields, fill_missing, is_missing
 from .structured_sources import ENRICHED_METADATA_FIELDS, fetch_structured_metadata, merge_metadata
-
-
-def paper_info_schema() -> Dict:
-    """Build the extraction schema lazily so CLI help does not require runtime dependencies."""
-    from pydantic import BaseModel, Field
-
-    class PaperInfo(BaseModel):
-        """Pydantic model for paper information extraction."""
-
-        abstract: str = Field(
-            ...,
-            description="The abstract/summary of the paper. If not found, return 'N/A'.",
-        )
-        pdf_url: str = Field(
-            ...,
-            description="The direct download URL for the PDF version. Look for links containing 'pdf' or 'download'. If not found, return 'N/A'.",
-        )
-
-    return PaperInfo.model_json_schema()
+from .web_extract import LLM_WEB_METADATA_FIELDS, extract_paper_metadata_from_web
 
 
 class PaperEnricher:
@@ -55,6 +37,9 @@ class PaperEnricher:
         cache: Optional[PaperCache] = None,
         refresh_cache: bool = False,
         structured_metadata_fetcher: Optional[Callable[..., dict[str, str]]] = None,
+        llm_max_urls: int = 3,
+        llm_crawl_timeout: float = 30,
+        llm_web_extractor: Optional[Callable[..., object]] = None,
     ):
         """
         Initialize the paper enricher.
@@ -73,9 +58,15 @@ class PaperEnricher:
             cache: Optional paper metadata cache
             refresh_cache: Ignore cached values and refresh external metadata
             structured_metadata_fetcher: Optional injectable fetcher for tests
+            llm_max_urls: Maximum URL candidates to try during LLM web extraction
+            llm_crawl_timeout: crawl4ai page timeout in seconds
+            llm_web_extractor: Optional injectable web extractor for tests
         """
         self.llm_provider_model = llm_provider_model
         self.llm_api_key = llm_api_key
+        self.llm_max_urls = llm_max_urls
+        self.llm_crawl_timeout = llm_crawl_timeout
+        self.llm_web_extractor = llm_web_extractor or extract_paper_metadata_from_web
         self.llm_base_url = llm_base_url
         self.max_retries = max_retries
         self.delay = delay
@@ -90,97 +81,6 @@ class PaperEnricher:
         self.cache_hits = 0
         self.cache_writes = 0
         self.crawler = None
-        
-    async def crawl_and_extract(self, url: str) -> Optional[Dict]:
-        """
-        Crawl a web page using crawl4ai with LLMExtractionStrategy.
-        
-        Args:
-            url: URL to crawl
-            
-        Returns:
-            Dictionary with abstract and pdf_url or None if failed
-        """
-        if not self.llm_api_key:
-            return None
-
-        try:
-            from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, BrowserConfig, LLMConfig, CacheMode
-            from crawl4ai.extraction_strategy import LLMExtractionStrategy
-        except ImportError as exc:
-            raise SystemExit(
-                "Missing dependency 'crawl4ai'. "
-                "Install dependencies with 'pip install -r requirements.txt' or 'pip install -e .'."
-            ) from exc
-
-        for attempt in range(self.max_retries):
-            try:
-                # Create LLMConfig with optional base_url
-                llm_config_params = {
-                    "provider": self.llm_provider_model,
-                    "api_token": self.llm_api_key
-                }
-                if self.llm_base_url:
-                    llm_config_params["base_url"] = self.llm_base_url
-                
-                llm_config = LLMConfig(**llm_config_params)
-                
-                # Create extraction strategy with Pydantic schema
-                extraction_strategy = LLMExtractionStrategy(
-                    llm_config=llm_config,
-                    schema=paper_info_schema(),
-                    extraction_type="schema",
-                    instruction="""You are an expert academic research assistant. Extract the following information from this academic paper page:
-                    
-                    1. Abstract: The abstract/summary of the paper. If not found, return "N/A".
-                    2. PDF URL: The direct download URL for the PDF version. Look for links containing "pdf" or "download". If not found, return "N/A".""",
-                    extra_args={
-                        "temperature": 0.1,
-                        "max_tokens": 1000
-                    }
-                )
-                
-                # Create browser config
-                browser_config = BrowserConfig(
-                    headless=True,
-                    verbose=False,
-                    user_agent_mode="random"     # Use random user agents
-                )
-                
-                # Create crawler run config with delay
-                crawler_config = CrawlerRunConfig(
-                    extraction_strategy=extraction_strategy,
-                    cache_mode=CacheMode.BYPASS,
-                    delay_before_return_html=5    # Wait 5 seconds for page to load
-                )
-                
-                # Use async with to manage crawler lifecycle
-                async with AsyncWebCrawler(config=browser_config) as crawler:
-                    result = await crawler.arun(url, config=crawler_config)
-                    if result.success and result.extracted_content:
-                        # Parse the extracted content
-                        extracted_data = json.loads(result.extracted_content)
-                        
-                        # Handle case where extracted_data might be a list
-                        if isinstance(extracted_data, list):
-                            if len(extracted_data) > 0:
-                                # Take the first item if it's a list
-                                extracted_data = extracted_data[0]
-                            else:
-                                # Return empty dict if list is empty
-                                extracted_data = {}
-                        
-                        return extracted_data
-                    else:
-                        print(f"Attempt {attempt + 1} failed for {url}: {result.error_message if result else 'Unknown error'}")
-                        
-            except Exception as e:
-                print(f"Attempt {attempt + 1} failed for {url}: {str(e)}")
-            
-            if attempt < self.max_retries - 1:
-                time.sleep(self.delay)
-        
-        return None
     
     async def process_paper(self, paper: Dict) -> Dict:
         """
@@ -225,15 +125,24 @@ class PaperEnricher:
         )
 
         if needs_llm:
-            extracted_info = await self.crawl_and_extract(str(url))
-            if extracted_info:
-                llm_info = {
-                    "abstract": extracted_info.get("abstract", "N/A"),
-                    "pdf_url": extracted_info.get("pdf_url", "N/A"),
-                    "metadata_source": append_metadata_source(enriched.get("metadata_source"), "llm"),
-                }
-                enriched = fill_missing(enriched, llm_info)
-                enriched["metadata_source"] = llm_info["metadata_source"]
+            extracted_info = await self.llm_web_extractor(
+                enriched,
+                llm_provider_model=self.llm_provider_model,
+                llm_api_key=self.llm_api_key,
+                llm_base_url=self.llm_base_url,
+                max_urls=self.llm_max_urls,
+                timeout=self.llm_crawl_timeout,
+                max_retries=self.max_retries,
+                delay_before_return_html=5,
+                contact_email=self.contact_email,
+            )
+            llm_info = extracted_info.to_metadata()
+            enriched = fill_missing(enriched, llm_info)
+            for field in LLM_WEB_METADATA_FIELDS:
+                if not is_missing(llm_info.get(field)):
+                    enriched[field] = llm_info[field]
+            if not is_missing(llm_info.get("abstract")) or not is_missing(llm_info.get("pdf_url")):
+                enriched["metadata_source"] = append_metadata_source(enriched.get("metadata_source"), "llm")
 
         enriched = finalize_enriched_record(enriched)
         if self.cache is not None:
@@ -287,6 +196,8 @@ async def main():
     parser.add_argument('--contact_email', default=None, help='Optional email for polite structured API requests')
     parser.add_argument('--semantic-scholar-api-key', dest='semantic_scholar_api_key', default=None, help='Optional Semantic Scholar API key; defaults to SEMANTIC_SCHOLAR_API_KEY')
     parser.add_argument('--structured_timeout', type=float, default=20, help='Timeout in seconds for structured source requests')
+    parser.add_argument('--llm-max-urls', '--llm_max_urls', dest='llm_max_urls', type=int, default=3, help='Maximum URL candidates to try with LLM web extraction')
+    parser.add_argument('--llm-crawl-timeout', '--llm_crawl_timeout', dest='llm_crawl_timeout', type=float, default=30, help='crawl4ai page timeout in seconds for LLM web extraction')
     parser.add_argument('--cache_db', '--cache-db', dest='cache_db', default=None, help='SQLite cache path; defaults to the project metadata_cache.sqlite when --project is provided')
     parser.add_argument('--no_cache', '--no-cache', dest='no_cache', action='store_true', help='Disable SQLite metadata cache')
     parser.add_argument('--refresh_cache', '--refresh-cache', dest='refresh_cache', action='store_true', help='Ignore cached metadata and refresh external sources')
@@ -319,6 +230,8 @@ async def main():
         contact_email=args.contact_email,
         semantic_scholar_api_key=args.semantic_scholar_api_key or os.environ.get("SEMANTIC_SCHOLAR_API_KEY", ""),
         structured_timeout=args.structured_timeout,
+        llm_max_urls=args.llm_max_urls,
+        llm_crawl_timeout=args.llm_crawl_timeout,
         cache=PaperCache(cache_db) if cache_db is not None else None,
         refresh_cache=args.refresh_cache,
     )
@@ -411,7 +324,7 @@ def write_enriched_csv(path: str | Path, papers: list[Dict], input_fieldnames: l
 def build_enriched_fieldnames(papers: list[Dict], input_fieldnames: list[str]) -> list[str]:
     ordered: list[str] = []
     seen: set[str] = set()
-    for field in [*input_fieldnames, *ENRICHED_METADATA_FIELDS]:
+    for field in [*input_fieldnames, *ENRICHED_METADATA_FIELDS, *LLM_WEB_METADATA_FIELDS]:
         if field not in seen:
             ordered.append(field)
             seen.add(field)

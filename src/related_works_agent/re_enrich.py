@@ -27,7 +27,7 @@ from .enrich_papers import (
     count_values,
     finalize_enriched_record,
 )
-from .project import cache_path, enriched_path
+from .project import cache_path, enriched_path, load_project_config
 from .records import is_missing
 from .structured_sources import ENRICHED_METADATA_FIELDS
 
@@ -54,18 +54,20 @@ async def main():
     """Main function to handle command line arguments and execute re-enrichment."""
     parser = argparse.ArgumentParser(description="Re-enrich incomplete paper metadata")
     parser.add_argument("--input", default="related_works_enriched.csv", help="Input CSV file path")
-    parser.add_argument("--llm_provider_model", default="deepseek/deepseek-chat", help='LLM provider and model combined (e.g., "deepseek/deepseek-chat")')
-    parser.add_argument("--llm_api_key", default=None, help="API key for the LLM provider")
-    parser.add_argument("--llm_base_url", default=None, help="Custom base URL for the LLM API (optional)")
+    parser.add_argument("--llm_provider_model", default=None, help='LLM provider and model combined (e.g., "deepseek/deepseek-chat"); defaults to the project.yaml llm config')
+    parser.add_argument("--llm_api_key", default=None, help="API key for the LLM provider; defaults to the env var named by project.yaml llm.api_key_env")
+    parser.add_argument("--llm_base_url", default=None, help="Custom base URL for the LLM API; defaults to the project.yaml llm.base_url")
     parser.add_argument("--project", default=None, help="Project name or path; re-enriches the project enriched CSV")
     parser.add_argument("--limit", type=int, default=0, help="Limit number of incomplete papers to re-process (0 for all)")
     parser.add_argument("--dry-run", "--dry_run", dest="dry_run", action="store_true", help="Print the re-enrichment plan without calling external sources or writing files")
     parser.add_argument("--no_structured_sources", action="store_true", help="Disable arXiv, Crossref, OpenAlex, and Semantic Scholar metadata lookup")
     parser.add_argument("--use-llm", "--use_llm", dest="use_llm", action="store_true", help="Enable LLM web extraction fallback")
     parser.add_argument("--no_llm", action="store_true", help="Disable LLM web extraction fallback")
-    parser.add_argument("--contact_email", default=None, help="Optional email for polite structured API requests")
+    parser.add_argument("--contact_email", default=None, help="Optional email for polite structured API requests; also used for Unpaywall open-access lookup")
     parser.add_argument("--semantic-scholar-api-key", dest="semantic_scholar_api_key", default=None, help="Optional Semantic Scholar API key; defaults to SEMANTIC_SCHOLAR_API_KEY")
     parser.add_argument("--structured_timeout", type=float, default=20, help="Timeout in seconds for structured source requests")
+    parser.add_argument("--llm-max-urls", "--llm_max_urls", dest="llm_max_urls", type=int, default=3, help="Maximum URL candidates to try with LLM web extraction")
+    parser.add_argument("--llm-crawl-timeout", "--llm_crawl_timeout", dest="llm_crawl_timeout", type=float, default=30, help="crawl4ai page timeout in seconds for LLM web extraction")
     parser.add_argument("--cache_db", "--cache-db", dest="cache_db", default=None, help="SQLite cache path; defaults to the project metadata_cache.sqlite when --project is provided")
     parser.add_argument("--no_cache", "--no-cache", dest="no_cache", action="store_true", help="Disable SQLite metadata cache")
     parser.add_argument("--refresh_cache", "--refresh-cache", dest="refresh_cache", action="store_true", help="Ignore cached metadata and refresh existing enrichment fields from external sources")
@@ -80,22 +82,33 @@ async def main():
         print(f"Error: Input file '{input_file}' does not exist.")
         return
 
+    llm_provider_model, llm_api_key, llm_base_url = resolve_llm_web_config(
+        project=args.project,
+        provider_model=args.llm_provider_model,
+        api_key=args.llm_api_key,
+        base_url=args.llm_base_url,
+    )
+
     use_llm = args.use_llm and not args.no_llm
-    if use_llm and not args.llm_api_key:
+    if use_llm and not llm_api_key:
         print("No LLM API key provided; LLM fallback is disabled.")
         use_llm = False
+    if use_llm:
+        print(f"LLM web extraction enabled: provider_model={llm_provider_model}, base_url={llm_base_url or 'default'}")
     if cache_db is not None and not args.dry_run:
         print(f"Using metadata cache: {cache_db}")
 
     enricher = PaperEnricher(
-        llm_provider_model=args.llm_provider_model,
-        llm_api_key=args.llm_api_key,
-        llm_base_url=args.llm_base_url,
+        llm_provider_model=llm_provider_model,
+        llm_api_key=llm_api_key,
+        llm_base_url=llm_base_url,
         use_structured_sources=not args.no_structured_sources,
         use_llm=use_llm,
         contact_email=args.contact_email,
         semantic_scholar_api_key=args.semantic_scholar_api_key or os.environ.get("SEMANTIC_SCHOLAR_API_KEY", ""),
         structured_timeout=args.structured_timeout,
+        llm_max_urls=args.llm_max_urls,
+        llm_crawl_timeout=args.llm_crawl_timeout,
         cache=PaperCache(cache_db) if cache_db is not None and not args.dry_run else None,
         refresh_cache=args.refresh_cache,
     )
@@ -377,6 +390,69 @@ def print_re_enrichment_summary(manifest: dict[str, object]) -> None:
     print(f"PDF URLs found before/after: {before['pdf_urls_found']} -> {after['pdf_urls_found']}")
     print(f"Cache hits: {manifest['cache_hits']}")
     print(f"Cache writes: {manifest['cache_writes']}")
+
+
+DEFAULT_LLM_PROVIDER_MODEL = "deepseek/deepseek-chat"
+
+
+def resolve_llm_web_config(
+    *,
+    project: str | None,
+    provider_model: str | None,
+    api_key: str | None,
+    base_url: str | None,
+    environ: dict[str, str] | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Resolve crawl4ai LLM web-extraction config.
+
+    Precedence for each field: CLI argument > project.yaml llm config > built-in
+    default. The API key itself is never stored in project.yaml; only the name of
+    the environment variable (``api_key_env``) is, so the key is read from the
+    environment. ``--llm_api_key`` still overrides everything when provided.
+    """
+    env = os.environ if environ is None else environ
+    project_llm = _project_llm_config(project)
+
+    resolved_provider_model = provider_model or _project_provider_model(project_llm) or DEFAULT_LLM_PROVIDER_MODEL
+    resolved_base_url = base_url or _clean_str(project_llm.get("base_url")) or None
+
+    resolved_api_key = api_key
+    if not resolved_api_key:
+        api_key_env = _clean_str(project_llm.get("api_key_env"))
+        if api_key_env:
+            resolved_api_key = env.get(api_key_env) or None
+
+    return resolved_provider_model, resolved_api_key, resolved_base_url
+
+
+def _project_llm_config(project: str | None) -> dict[str, object]:
+    config = load_project_config(project)
+    llm_config = config.get("llm") if isinstance(config, dict) else None
+    return llm_config if isinstance(llm_config, dict) else {}
+
+
+def _project_provider_model(project_llm: dict[str, object]) -> str | None:
+    """Map a project.yaml llm block to a crawl4ai/litellm ``provider/model`` string.
+
+    project.yaml stores an OpenAI-compatible ``provider`` label (used by ``rw
+    rank``) plus a ``model``. crawl4ai/litellm expects a ``<provider>/<model>``
+    identifier, and OpenAI-compatible custom endpoints are addressed via the
+    ``openai/`` prefix combined with an explicit ``base_url``.
+    """
+    model = _clean_str(project_llm.get("model"))
+    if not model:
+        return None
+    if "/" in model:
+        return model
+    provider = _clean_str(project_llm.get("provider")).lower()
+    prefix = "openai" if provider in ("", "openai-compatible", "openai") else provider
+    return f"{prefix}/{model}"
+
+
+def _clean_str(value: object) -> str:
+    if is_missing(value):
+        return ""
+    return str(value).strip()
 
 
 def resolve_cache_db(project: str | None, cache_db: str | None, no_cache: bool) -> Path | None:

@@ -7,6 +7,7 @@ Related Works Agent 是一个可复现的文献调研命令行工具。它把一
 ```text
 Step 1  init       创建独立 project 工作区
 Step 2  search     从 Semantic Scholar、OpenAlex、Crossref、arXiv 搜索候选论文
+Step 2b manual-search 从 Chrome/Netscape 书签导入手动搜索补充结果
 Step 3  merge      合并 raw CSV 并做多级去重
 Step 4  enrich     补充摘要、PDF URL、DOI、作者、年份等元数据
 Step 5  re-enrich  对不完整论文再次补全
@@ -192,6 +193,11 @@ rw init "market regime switch"
 # Step 2: 编辑 projects/market-regime-switch/queries.yaml 后执行搜索
 rw search --project "market regime switch"
 
+# Step 2b: 可选，从 Chrome/Netscape 书签导入手动搜索补充结果
+rw manual-search --project "market regime switch" \
+  --bookmarks bookmarks.html \
+  --folder "manual search folder"
+
 # Step 3: 合并并去重 raw 搜索结果
 rw merge --project "market regime switch"
 
@@ -294,9 +300,42 @@ raw CSV 会保留搜索证据字段，例如 `query_id`、`query`、`provider`�
 
 默认情况下，`max_results` 是硬目标。如果所有 provider 也无法返回足够唯一结果，Step 2 会写 `.partial.csv` 并在 manifest 中记录 shortfall。
 
+## Step 2b: 手动搜索补充
+
+从 Chrome/Netscape bookmarks HTML 中导入某个书签文件夹的链接，作为 Step 2 raw evidence 的补充。该步骤不请求外部 provider，只把手动收集到的论文链接转换成和 `rw search` 相同 schema 的 raw CSV，后续由 `rw merge`、`rw enrich` 等步骤继续处理。
+
+```bash
+rw manual-search --project "market regime switch" \
+  --bookmarks bookmarks.html \
+  --folder "manual search folder"
+
+rw manual-search --project "market regime switch" \
+  --bookmarks bookmarks.html \
+  --folder "Bookmarks Bar/gnn+stock" \
+  --query-id manual-gnn-stock
+```
+
+参数：
+
+- `--project`：project 名称或路径，输出到 `raw/`。
+- `--bookmarks`：Chrome/Netscape bookmarks HTML 导出文件。
+- `--folder`：要导入的书签文件夹名；也支持 slash path，例如 `Bookmarks Bar/gnn+stock`。
+- `--query-id`：可选 raw search query id，默认 `manual-<folder-slug>`。
+- `--query`：可选 query 标签，默认 `manual bookmark folder: <folder>`。
+- `--provider`：可选 provider 标签，默认 `manual_google_scholar`。
+- `--result-source`：可选来源标签，默认 `manual_bookmark`。
+- `--output-dir`：不使用 `--project` 时的输出目录。
+
+输出：
+
+- `raw/<query-id>-<search_time>.csv`
+- `raw/manual_search_run_<search_time>.json`
+
+导入时会跳过 Google 搜索页、Google Scholar 搜索页、verification/captcha 页面和重复 URL。保留下来的链接会写入 `title`、`link`、`provider`、`position`、`searched_at` 等 raw 字段，DOI、arXiv ID、作者、年份、摘要等字段留给 Step 4 补充。
+
 ## Step 3: 合并与去重
 
-合并 Step 2 的 raw CSV，并去掉重复论文。
+合并 Step 2 和可选 Step 2b 的 raw CSV，并去掉重复论文。
 
 ```bash
 rw merge --project "market regime switch"

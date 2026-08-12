@@ -110,12 +110,11 @@ class PaperCache:
             self.connection.execute(
                 """
                 UPDATE paper_cache
-                SET canonical_key = ?, title = ?, link = ?, status = ?, retry_count = ?,
+                SET title = ?, link = ?, status = ?, retry_count = ?,
                     metadata_json = ?, last_error = ?, metadata_source = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    canonical_key,
                     str(paper.get("title", "") or ""),
                     str(paper.get("link", "") or ""),
                     status,

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from related_works_agent.cache import PaperCache
 from related_works_agent.enrich_papers import PaperEnricher, run_enrichment
+from related_works_agent.web_extract import WebExtractionResult
 from related_works_agent.structured_sources import (
     ENRICHED_METADATA_FIELDS,
     parse_openalex_work,
@@ -117,35 +118,41 @@ class Step4EnrichmentRunTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls[0][1]["semantic_scholar_api_key"], "S2KEY")
 
     async def test_default_enricher_does_not_call_llm_fallback(self) -> None:
-        called_urls: list[str] = []
-        enricher = PaperEnricher(use_structured_sources=False)
+        called_papers: list[dict[str, object]] = []
 
-        async def fake_crawl(url: str) -> dict[str, str]:
-            called_urls.append(url)
-            return {
-                "abstract": "LLM abstract",
-                "pdf_url": "https://example.com/llm.pdf",
-            }
+        async def fake_web_extractor(paper: dict[str, object], **_kwargs: object) -> WebExtractionResult:
+            called_papers.append(paper)
+            return WebExtractionResult(
+                abstract="LLM abstract",
+                pdf_url="https://example.com/llm.pdf",
+                source_url=str(paper.get("link", "")),
+                status="success",
+            )
 
-        enricher.crawl_and_extract = fake_crawl
+        enricher = PaperEnricher(use_structured_sources=False, llm_web_extractor=fake_web_extractor)
         with redirect_stdout(io.StringIO()):
             result = await enricher.process_paper({"title": "Needs Metadata", "link": "https://example.com/paper"})
 
-        self.assertEqual(called_urls, [])
+        self.assertEqual(called_papers, [])
         self.assertEqual(result["abstract"], "N/A")
         self.assertEqual(result["pdf_url"], "N/A")
         self.assertEqual(result["enrichment_status"], "failed")
 
     async def test_explicit_llm_fallback_fills_missing_core_fields(self) -> None:
-        enricher = PaperEnricher(use_structured_sources=False, use_llm=True, llm_api_key="test-key")
+        async def fake_web_extractor(_paper: dict[str, object], **_kwargs: object) -> WebExtractionResult:
+            return WebExtractionResult(
+                abstract="LLM abstract",
+                pdf_url="https://example.com/llm.pdf",
+                source_url="https://example.com/paper",
+                status="success",
+            )
 
-        async def fake_crawl(_url: str) -> dict[str, str]:
-            return {
-                "abstract": "LLM abstract",
-                "pdf_url": "https://example.com/llm.pdf",
-            }
-
-        enricher.crawl_and_extract = fake_crawl
+        enricher = PaperEnricher(
+            use_structured_sources=False,
+            use_llm=True,
+            llm_api_key="test-key",
+            llm_web_extractor=fake_web_extractor,
+        )
         with redirect_stdout(io.StringIO()):
             result = await enricher.process_paper({"title": "Needs Metadata", "link": "https://example.com/paper"})
 
